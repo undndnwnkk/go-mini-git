@@ -1,255 +1,105 @@
 # go-mini-git
 
-go-mini-git is a compact Git-inspired version control project written in Go.
-It focuses on practical engineering skills: concurrency, cancellation, HTTP services,
-configuration layering, and operational basics.
+A small version control tool inspired by Git. It takes snapshots of a directory, shows what changed between two of them and restores any snapshot to a folder. You can use it from the command line or over HTTP.
 
-At a high level, the project can:
-- scan files from a root directory,
-- build immutable snapshots,
-- store content-addressed file objects,
-- diff snapshots,
-- restore a snapshot into a target directory,
-- expose all major operations via HTTP.
+I wrote it to practice Go concurrency and to see how content-addressed storage works. It uses the standard library plus one package for UUIDs.
 
-## Why This Project
+## Quick start
 
-The repository is intentionally built to demonstrate a clean progression from:
-- simple goroutines and WaitGroup usage,
-- to channels and producer/consumer patterns,
-- to a bounded worker pool with context cancellation,
-- and then into backend concerns (HTTP, middleware, config, logging, graceful shutdown).
-
-This makes the codebase useful both as a learning reference and as a portfolio-ready mini system.
-
-## Feature Overview
-
-### CLI Commands
-
-- `minigit init`
-	Creates local storage directories:
-	- `.minigit/objects`
-	- `.minigit/snapshots`
-
-- `minigit scan <path>`
-	Scans a directory and prints discovered files.
-
-- `minigit snapshot <path> [--workers N] [--timeout 10s]`
-	Builds a snapshot using concurrent hashing.
-	- `--workers` controls worker pool size.
-	- `--timeout` cancels the operation after a deadline.
-
-- `minigit list`
-	Lists saved snapshots sorted by `created_at` descending.
-
-- `minigit diff <old-id> <new-id>`
-	Shows added/deleted/modified file changes between snapshots.
-
-- `minigit restore <snapshot-id> <target-dir>`
-	Restores files from object storage into a target directory.
-
-- `minigit config`
-	Prints effective runtime configuration (with safe output).
-
-- `minigit serve`
-	Starts HTTP API with middleware and graceful shutdown.
-
-### HTTP API
-
-When running `minigit serve`, these routes are available:
-
-- `GET /healthz`
-	Health check endpoint.
-
-- `GET /metrics`
-	In-memory service metrics.
-
-- `GET /config`
-	Effective runtime config (secrets are not exposed).
-
-- `GET /snapshots`
-	List all snapshots.
-
-- `GET /snapshots/{id}`
-	Fetch a single snapshot by ID.
-
-- `GET /diff?from=<id>&to=<id>`
-	Compute snapshot diff.
-
-- `POST /snapshots`
-	Create snapshot from JSON payload:
-	```json
-	{
-		"root": "./testdata",
-		"workers": 4
-	}
-	```
-
-- `POST /restore`
-	Restore snapshot from JSON payload:
-	```json
-	{
-		"snapshot_id": "<snapshot-id>",
-		"target_dir": "./restore-target"
-	}
-	```
-
-## Implementation Details
-
-### Snapshot Data Model
-
-Each snapshot contains:
-- unique snapshot ID,
-- root path,
-- creation timestamp,
-- file entries with path, size, mod time, and hash.
-
-Objects are stored by hash under a Git-like layout:
-- `<objects_dir>/<first_2_hash_chars>/<full_hash>`
-
-This ensures content deduplication: identical file content is stored once.
-
-### Concurrency Pipeline (Worker Pool)
-
-Snapshot creation uses a cancellable pipeline:
-
-1. Producer walks the filesystem and sends file jobs into `jobs` channel.
-2. `N` workers read jobs and hash files concurrently.
-3. Workers send results and errors through `results` channel.
-4. On first error, context is canceled and remaining work is stopped.
-5. WaitGroup ensures all workers exit.
-6. Channels are closed from one ownership point to avoid leaks/panics.
-
-Design choices:
-- bounded concurrency (via worker count),
-- context propagation through all major operations,
-- `select`-based cancellation handling,
-- race-safe shared state updates with mutexes.
-
-### Cancellation and Lifecycle
-
-- CLI root context is created with `signal.NotifyContext`.
-- `SIGINT`/`SIGTERM` cancel ongoing operations.
-- HTTP server shutdown uses `context.WithTimeout` and `Server.Shutdown`.
-- Snapshot operations support explicit timeout (`--timeout`) and request cancellation.
-
-### Middleware and Observability
-
-- Request ID middleware:
-	- reads `X-Request-ID` if provided,
-	- generates one otherwise,
-	- stores it in request context and response headers.
-
-- Logging middleware:
-	- structured JSON logs via `log/slog`,
-	- method/path/status/duration/request_id/remote_addr fields.
-
-- Recovery middleware:
-	- catches panics,
-	- logs structured panic event,
-	- returns HTTP 500 safely.
-
-- Optional Basic Auth middleware:
-	- enabled when both auth env vars are set.
-
-- In-memory metrics:
-	- request count,
-	- snapshot operations,
-	- restore operations,
-	- failures and last error,
-	- protected with mutex/RWMutex semantics.
-
-## Configuration
-
-Configuration is layered:
-1. built-in defaults,
-2. optional JSON config file (`MINIGIT_CONFIG`),
-3. environment variable overrides.
-
-### Environment Variables
-
-- `MINIGIT_CONFIG` - path to JSON config file.
-- `MINIGIT_STORAGE` - storage root directory (default `.minigit`).
-- `MINIGIT_PORT` - HTTP port (supports `8080` or `:8080`).
-- `MINIGIT_WORKERS` - worker pool size.
-- `MINIGIT_SHUTDOWN_TIMEOUT` - graceful shutdown timeout (for example `5s`).
-- `MINIGIT_HTTP_READ_TIMEOUT` - HTTP server read timeout.
-- `MINIGIT_HTTP_WRITE_TIMEOUT` - HTTP server write timeout.
-- `MINIGIT_LOG_LEVEL` - `debug|info|warn|error`.
-- `MINIGIT_BASIC_AUTH_USER` - Basic Auth username.
-- `MINIGIT_BASIC_AUTH_PASSWORD` - Basic Auth password.
-
-Example config file is provided in `minigit.example.json`.
-
-## Quick Start
-
-### Build
+You need Go 1.26 or newer.
 
 ```bash
-go build ./cmd/app
+git clone https://github.com/undndnwnkk/go-mini-git.git
+cd go-mini-git
+go build -o minigit ./cmd/app
+./minigit init
 ```
 
-### Initialize Storage
+Take a snapshot, change something and take another:
 
 ```bash
-minigit init
+mkdir demo && echo hello > demo/a.txt
+./minigit snapshot demo
+echo changed > demo/a.txt && echo new > demo/c.txt
+./minigit snapshot demo
+./minigit list
 ```
 
-### Create Snapshot with Worker Pool
+`list` prints the snapshot IDs. Use them to compare and restore:
 
 ```bash
-minigit snapshot ./testdata --workers 4 --timeout 30s
+./minigit diff <old-id> <new-id>
+# MODIFIED    a.txt
+# ADDED    c.txt
+
+./minigit restore <old-id> restored
 ```
 
-### Start API Server
+## How it works
+
+Each file is hashed with SHA-256 and stored under its hash, in `.minigit/objects/<first two characters>/<hash>`. Files with the same content are stored once. A snapshot is a JSON file listing paths, sizes, modification times and hashes, so a diff only compares hashes.
+
+Hashing runs in a worker pool ([scan.go](internal/service/scan.go)):
+
+1. One goroutine walks the directory and sends files to a channel.
+2. A fixed number of workers hash them and send back results.
+3. The first error cancels the context, which stops the walk and the workers.
+
+Ctrl+C or `--timeout` cancels a snapshot the same way.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `init` | creates the `.minigit` storage folders |
+| `scan <path>` | lists files and their sizes |
+| `snapshot <path> [--workers N] [--timeout 30s]` | saves a snapshot |
+| `list` | lists snapshots |
+| `diff <old-id> <new-id>` | shows added, modified and deleted files |
+| `restore <id> <target-dir>` | writes a snapshot's files to a folder |
+| `config` | prints the current settings |
+| `serve` | starts the HTTP server on port 8080 |
+
+## HTTP API
 
 ```bash
-minigit serve
+./minigit serve
+curl -X POST http://localhost:8080/snapshots -d '{"root": "./demo", "workers": 4}'
 ```
 
-### Create Snapshot via API
+| Method | Path | What it does |
+|---|---|---|
+| `GET` | `/snapshots`, `/snapshots/{id}` | lists snapshots or returns one |
+| `POST` | `/snapshots` | takes a snapshot (`root`, `workers`) |
+| `GET` | `/diff?from=<id>&to=<id>` | compares two snapshots |
+| `POST` | `/restore` | restores a snapshot (`snapshot_id`, `target_dir`) |
+| `GET` | `/healthz`, `/metrics`, `/config` | health check, counters as JSON, settings |
+
+The middleware adds request IDs, JSON logs, panic recovery, counters and optional Basic Auth. On SIGINT or SIGTERM the server finishes active requests before it exits.
+
+The API reads and writes any path the process can access. Run it locally, or turn on Basic Auth.
+
+## Settings
+
+Environment variables override the JSON file named in `MINIGIT_CONFIG`, which overrides the defaults. [minigit.example.json](minigit.example.json) shows every field.
+
+| Variable | Sets |
+|---|---|
+| `MINIGIT_STORAGE` | storage folder, `.minigit` by default |
+| `MINIGIT_PORT` | HTTP port |
+| `MINIGIT_WORKERS` | number of hashing workers |
+| `MINIGIT_LOG_LEVEL` | `debug`, `info`, `warn` or `error` |
+| `MINIGIT_HTTP_READ_TIMEOUT`, `MINIGIT_HTTP_WRITE_TIMEOUT`, `MINIGIT_SHUTDOWN_TIMEOUT` | server timeouts, for example `5s` |
+| `MINIGIT_BASIC_AUTH_USER`, `MINIGIT_BASIC_AUTH_PASSWORD` | Basic Auth, on when both are set |
+
+## Tests
 
 ```bash
-curl -X POST http://localhost:8080/snapshots \
-	-H "Content-Type: application/json" \
-	-d '{"root":"./testdata","workers":4}'
+go test -race ./...
 ```
 
-## Project Structure
+The tests cover object storage, diff, restore, cancellation, config loading and argument parsing.
 
-- `cmd/app/main.go`
-	CLI entrypoint and command routing.
+## Limitations
 
-- `internal/service`
-	Core domain logic: scan, hash, snapshot, diff, restore, object storage.
-
-- `internal/api`
-	HTTP handlers, middleware, request context helpers, metrics state.
-
-- `internal/config`
-	Configuration model, parsing, defaults, normalization, env/file loading.
-
-- `internal/model`
-	Data transfer/domain models.
-
-## Testing
-
-Run unit tests:
-
-```bash
-go test ./...
-```
-
-Run race detector (requires CGO and a C compiler in PATH):
-
-```bash
-CGO_ENABLED=1 go test -race ./internal/service ./internal/api
-```
-
-## Future Improvements
-
-- operation IDs + explicit cancel endpoint for long snapshot requests,
-- persistent metrics export format (for example Prometheus text endpoint),
-- stronger integration test suite for full CLI and HTTP flows,
-- optional snapshot metadata (author/message/tags),
-- pluggable storage backend abstraction.
+There are no branches, commits or merges, and no ignore file. Snapshots store whole files without compression.
